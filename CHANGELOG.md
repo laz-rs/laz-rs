@@ -1,3 +1,32 @@
+# 0.14.0
+
+- Fix decompression of RGB12 version 1: when the upper byte of a color changed,
+  it was combined with the previous one instead of replacing it (#75)
+- Fix compression of RGB12 version 1, the upper byte of blue used the wrong context,
+  making the files unreadable by LASzip (#75)
+- Fix `par_decompress_buffer` which panicked on valid data
+- Fix seeking in files using variable-size chunks,
+  `LasZipDecompressor` and `ParLasZipDecompressor` could go to the wrong point
+- Fix `ParLasZipAppender` which panicked when appending to a file using variable-size chunks
+- Fix `LasZipCompressor` adding an empty chunk at the end of the chunk table
+  when using variable-size chunks
+- Fix reading chunk tables with counts bigger than `i32::MAX`
+
+- Corrupted or malicious data now should result in an error instead of a panic,
+  a stack overflow, or an abort of the process:
+  - sizes read from the data (chunk table, chunks, layers, point counts) are not trusted
+    anymore to allocate memory
+  - the items of the Laszip VLR are validated (new `LasZipError::InvalidLazItemSize`
+    and `LasZipError::InvalidPointSize`)
+  - invalid start of the arithmetic decoder (#77) and endless GPS time sequence switches (#76)
+    are detected
+  - arithmetic overflows wrap
+- Buffers smaller than a point given to `decompress_one` / `compress_one` now result in an error
+
+- `ParLasZipDecompressor` only decompresses the points that are requested,
+  it used to decompress the whole last chunk read, which could take a lot of time and memory
+- Faster compression / decompression of chunks: models used internall are lazily created
+
 # 0.13.0
 
 - Fix context reset in wavepacket decompression
