@@ -749,11 +749,17 @@ pub mod v2 {
         // can't have arrays as ArithmeticModel is not a copy type
         scan_angle_rank: Vec<ArithmeticModel>,
         // 2
-        bit_byte: Vec<ArithmeticModel>,
+        // Like in LASzip, the models of these 256 entries tables are created when first used
+        bit_byte: Vec<Option<ArithmeticModel>>,
         // 256
-        classification: Vec<ArithmeticModel>,
+        classification: Vec<Option<ArithmeticModel>>,
         //256
-        user_data: Vec<ArithmeticModel>, //256
+        user_data: Vec<Option<ArithmeticModel>>, //256
+    }
+
+    /// Returns the model at `index`, creating it if it was not used yet
+    fn lazy_model(models: &mut [Option<ArithmeticModel>], index: u8) -> &mut ArithmeticModel {
+        models[usize::from(index)].get_or_insert_with(|| ArithmeticModelBuilder::new(256).build())
     }
 
     impl Common {
@@ -771,15 +777,9 @@ pub mod v2 {
                 scan_angle_rank: (0..2)
                     .map(|_i| ArithmeticModelBuilder::new(256).build())
                     .collect(),
-                bit_byte: (0..256)
-                    .map(|_i| ArithmeticModelBuilder::new(256).build())
-                    .collect(),
-                classification: (0..256)
-                    .map(|_i| ArithmeticModelBuilder::new(256).build())
-                    .collect(),
-                user_data: (0..256)
-                    .map(|_i| ArithmeticModelBuilder::new(256).build())
-                    .collect(),
+                bit_byte: (0..256).map(|_i| None).collect(),
+                classification: (0..256).map(|_i| None).collect(),
+                user_data: (0..256).map(|_i| None).collect(),
             }
         }
     }
@@ -855,10 +855,8 @@ pub mod v2 {
             if changed_values.bit_fields_changed() {
                 let b = current_point.bit_fields();
                 let last_b = self.last_point.bit_fields();
-                encoder.encode_symbol(
-                    unsafe { self.common.bit_byte.get_unchecked_mut(last_b as usize) },
-                    u32::from(b),
-                )?;
+                encoder
+                    .encode_symbol(lazy_model(&mut self.common.bit_byte, last_b), u32::from(b))?;
             }
 
             if changed_values.intensity_changed() {
@@ -873,11 +871,10 @@ pub mod v2 {
 
             if changed_values.classification_changed() {
                 encoder.encode_symbol(
-                    unsafe {
-                        self.common
-                            .classification
-                            .get_unchecked_mut(self.last_point.classification as usize)
-                    },
+                    lazy_model(
+                        &mut self.common.classification,
+                        self.last_point.classification,
+                    ),
                     u32::from(current_point.classification),
                 )?;
             }
@@ -899,11 +896,7 @@ pub mod v2 {
 
             if changed_values.user_data_changed() {
                 encoder.encode_symbol(
-                    unsafe {
-                        self.common
-                            .user_data
-                            .get_unchecked_mut(self.last_point.user_data as usize)
-                    },
+                    lazy_model(&mut self.common.user_data, self.last_point.user_data),
                     u32::from(current_point.user_data),
                 )?;
             }
@@ -1038,9 +1031,7 @@ pub mod v2 {
 
                     if changed_value.bit_fields_changed() {
                         let mut b = self.last_point.bit_fields();
-                        b = decoder
-                            .decode_symbol(self.common.bit_byte.get_unchecked_mut(b as usize))?
-                            as u8;
+                        b = decoder.decode_symbol(lazy_model(&mut self.common.bit_byte, b))? as u8;
                         self.last_point.set_bit_fields(b);
                     }
 
@@ -1065,13 +1056,11 @@ pub mod v2 {
                     }
 
                     if changed_value.classification_changed() {
-                        self.last_point.set_classification(
-                            decoder.decode_symbol(
-                                self.common
-                                    .classification
-                                    .get_unchecked_mut(self.last_point.classification as usize),
-                            )? as u8,
-                        );
+                        self.last_point
+                            .set_classification(decoder.decode_symbol(lazy_model(
+                                &mut self.common.classification,
+                                self.last_point.classification,
+                            ))? as u8);
                     }
 
                     if changed_value.scan_angle_rank_changed() {
@@ -1085,13 +1074,11 @@ pub mod v2 {
                     }
 
                     if changed_value.user_data_changed() {
-                        self.last_point.set_user_data(
-                            decoder.decode_symbol(
-                                self.common
-                                    .user_data
-                                    .get_unchecked_mut(self.last_point.user_data as usize),
-                            )? as u8,
-                        );
+                        self.last_point
+                            .set_user_data(decoder.decode_symbol(lazy_model(
+                                &mut self.common.user_data,
+                                self.last_point.user_data,
+                            ))? as u8);
                     }
 
                     if changed_value.point_source_id_changed() {

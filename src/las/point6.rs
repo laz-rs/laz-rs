@@ -464,37 +464,47 @@ mod v3_v4 {
         gps_time: IntegerDecompressor,
     }
 
-    impl Default for Point6Decompressors {
-        fn default() -> Self {
+    impl Point6Decompressors {
+        /// Creates the decompressors without their models, see [Self::init]
+        fn not_initialized() -> Self {
             Self {
                 dx: IntegerDecompressorBuilder::new()
                     .bits(32)
                     .contexts(2)
-                    .build_initialized(),
+                    .build(),
                 dy: IntegerDecompressorBuilder::new()
                     .bits(32)
                     .contexts(22)
-                    .build_initialized(),
+                    .build(),
                 z: IntegerDecompressorBuilder::new()
                     .bits(32)
                     .contexts(20)
-                    .build_initialized(),
+                    .build(),
                 intensity: IntegerDecompressorBuilder::new()
                     .bits(16)
                     .contexts(4)
-                    .build_initialized(),
+                    .build(),
                 scan_angle: IntegerDecompressorBuilder::new()
                     .bits(16)
                     .contexts(2)
-                    .build_initialized(),
-                source_id: IntegerDecompressorBuilder::new()
-                    .bits(16)
-                    .build_initialized(),
+                    .build(),
+                source_id: IntegerDecompressorBuilder::new().bits(16).build(),
                 gps_time: IntegerDecompressorBuilder::new()
                     .bits(32)
                     .contexts(9)
-                    .build_initialized(),
+                    .build(),
             }
+        }
+
+        /// Creates the models of the decompressors
+        fn init(&mut self) {
+            self.dx.init();
+            self.dy.init();
+            self.z.init();
+            self.intensity.init();
+            self.scan_angle.init();
+            self.source_id.init();
+            self.gps_time.init();
         }
     }
 
@@ -523,11 +533,31 @@ mod v3_v4 {
                 last_y_diff_median5: [StreamingMedian::<i32>::new(); 12],
                 last_z: [point.z; 8],
                 models: Point6Models::default(),
-                decompressors: Point6Decompressors::default(),
+                decompressors: Point6Decompressors::not_initialized(),
                 gps_sequences: GpsTimeSequences::from_point(point),
             };
+            me.decompressors.init();
             me.last_point.gps_time_change = false;
             me
+        }
+
+        /// A context that is replaced (with [Self::from_last_point]) before being used.
+        ///
+        /// Like in LASzip, its decompressors are not initialized,
+        /// as it would be a waste of time and memory.
+        fn unused() -> Self {
+            let point = Point6::default();
+            Self {
+                unused: true,
+                last_point: point,
+                last_intensities: [point.intensity; 8],
+                last_x_diff_median5: [StreamingMedian::<i32>::new(); 12],
+                last_y_diff_median5: [StreamingMedian::<i32>::new(); 12],
+                last_z: [point.z; 8],
+                models: Point6Models::default(),
+                decompressors: Point6Decompressors::not_initialized(),
+                gps_sequences: GpsTimeSequences::from_point(&point),
+            }
         }
     }
 
@@ -670,7 +700,6 @@ mod v3_v4 {
 
     impl<const VERSION: usize> Default for LasPoint6DecompressorImpl<VERSION> {
         fn default() -> Self {
-            let p = Point6::default();
             Self {
                 decoders: Point6Decoders::default(),
                 layers_sizes: Default::default(),
@@ -678,10 +707,10 @@ mod v3_v4 {
                 is_requested: Point6FieldFlags::default(),
                 current_context: 0,
                 contexts: [
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
+                    Point6DecompressionContext::unused(),
+                    Point6DecompressionContext::unused(),
+                    Point6DecompressionContext::unused(),
+                    Point6DecompressionContext::unused(),
                 ],
             }
         }
@@ -1282,35 +1311,35 @@ mod v3_v4 {
         gps_time: IntegerCompressor,
     }
 
-    impl Default for Point6Compressors {
-        fn default() -> Self {
+    impl Point6Compressors {
+        /// Creates the compressors without their models, see [Self::init]
+        fn not_initialized() -> Self {
             Self {
-                dx: IntegerCompressorBuilder::new()
-                    .bits(32)
-                    .contexts(2)
-                    .build_initialized(),
+                dx: IntegerCompressorBuilder::new().bits(32).contexts(2).build(),
                 dy: IntegerCompressorBuilder::new()
                     .bits(32)
                     .contexts(22)
-                    .build_initialized(),
+                    .build(),
                 z: IntegerCompressorBuilder::new()
                     .bits(32)
                     .contexts(20)
-                    .build_initialized(),
-                intensity: IntegerCompressorBuilder::new()
-                    .bits(16)
-                    .contexts(4)
-                    .build_initialized(),
-                scan_angle: IntegerCompressorBuilder::new()
-                    .bits(16)
-                    .contexts(2)
-                    .build_initialized(),
-                source_id: IntegerCompressorBuilder::new().bits(16).build_initialized(),
-                gps_time: IntegerCompressorBuilder::new()
-                    .bits(32)
-                    .contexts(9)
-                    .build_initialized(),
+                    .build(),
+                intensity: IntegerCompressorBuilder::new().bits(16).contexts(4).build(),
+                scan_angle: IntegerCompressorBuilder::new().bits(16).contexts(2).build(),
+                source_id: IntegerCompressorBuilder::new().bits(16).build(),
+                gps_time: IntegerCompressorBuilder::new().bits(32).contexts(9).build(),
             }
+        }
+
+        /// Creates the models of the compressors
+        fn init(&mut self) {
+            self.dx.init();
+            self.dy.init();
+            self.z.init();
+            self.intensity.init();
+            self.scan_angle.init();
+            self.source_id.init();
+            self.gps_time.init();
         }
     }
 
@@ -1330,7 +1359,8 @@ mod v3_v4 {
             Self {
                 unused: true,
                 models: Point6Models::default(),
-                compressors: Point6Compressors::default(),
+                // Like in LASzip, they are initialized when the context is used
+                compressors: Point6Compressors::not_initialized(),
                 gps_sequences: GpsTimeSequences::default(),
                 last_intensities: [0u16; 8],
                 last_x_diff_median5: [StreamingMedian::<i32>::new(); 12],
@@ -1342,6 +1372,7 @@ mod v3_v4 {
 
     impl Point6CompressionContext {
         fn init_from_last(&mut self, last: &Point6) {
+            self.compressors.init();
             self.gps_sequences = GpsTimeSequences::from_point(last);
             self.unused = false;
             self.last_z = [last.z; 8];
