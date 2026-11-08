@@ -263,12 +263,12 @@ pub mod v1 {
             }
 
             if color_diff.upper_red_byte_changed() {
-                self.last.red |= (self.decompress_byte(
+                let new_upper_red = self.decompress_byte(
                     decoder,
                     UPPER_RED_BYTE_CONTEXT,
                     upper_byte(self.last.red),
-                )? as u16)
-                    << 8;
+                )?;
+                self.last.red = (new_upper_red as u16) << 8 | self.last.red & 0x00FF;
             }
 
             if color_diff.lower_green_byte_changed() {
@@ -281,12 +281,12 @@ pub mod v1 {
             }
 
             if color_diff.upper_green_byte_changed() {
-                self.last.green |= (self.decompress_byte(
+                let new_upper_green = self.decompress_byte(
                     decoder,
                     UPPER_GREEN_BYTE_CONTEXT,
                     upper_byte(self.last.green),
-                )? as u16)
-                    << 8;
+                )?;
+                self.last.green = (new_upper_green as u16) << 8 | self.last.green & 0x00FF;
             }
 
             if color_diff.lower_blue_byte_changed() {
@@ -299,12 +299,12 @@ pub mod v1 {
             }
 
             if color_diff.upper_blue_byte_changed() {
-                self.last.blue |= (self.decompress_byte(
+                let new_upper_blue = self.decompress_byte(
                     decoder,
                     UPPER_BLUE_BYTE_CONTEXT,
                     upper_byte(self.last.blue),
-                )? as u16)
-                    << 8;
+                )?;
+                self.last.blue = (new_upper_blue as u16) << 8 | self.last.blue & 0x00FF;
             }
             self.last.pack_into(buf);
             Ok(())
@@ -387,7 +387,7 @@ pub mod v1 {
                     &mut encoder,
                     i32::from(upper_byte(self.last.blue)),
                     i32::from(upper_byte(current_point.blue)),
-                    UPPER_GREEN_BYTE_CONTEXT,
+                    UPPER_BLUE_BYTE_CONTEXT,
                 )?;
             }
             self.last = current_point;
@@ -920,6 +920,111 @@ pub mod v4 {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::io::{Cursor, Write};
+
+    use crate::compressors::IntegerCompressorBuilder;
+    use crate::encoders::ArithmeticEncoder;
+    use crate::models::ArithmeticModelBuilder;
+    use crate::packers::Packable;
+    use crate::record::{
+        RecordCompressor, RecordDecompressor, SequentialPointRecordCompressor,
+        SequentialPointRecordDecompressor,
+    };
+
+    /// Colors whose upper bytes change while their lower bytes do not, and the opposite
+    fn v1_test_colors() -> Vec<RGB> {
+        [
+            (0x0101, 0x0101, 0x0101),
+            (0x0201, 0x0301, 0x0401),
+            (0x0101, 0x0101, 0x0101),
+            (0x8001, 0x0201, 0x0301),
+            (0x80FF, 0x02FE, 0x03FD),
+            (0x7F00, 0xFF00, 0x0000),
+            (0x0000, 0x0000, 0xFFFF),
+        ]
+        .into_iter()
+        .map(|(red, green, blue)| RGB { red, green, blue })
+        .collect()
+    }
+
+    fn compress_v1(colors: &[RGB]) -> Vec<u8> {
+        let mut compressor = SequentialPointRecordCompressor::new(Cursor::new(Vec::<u8>::new()));
+        compressor.add_field_compressor(v1::LasRGBCompressor::default());
+        let mut buf = [0u8; 6];
+        for color in colors {
+            color.pack_into(&mut buf);
+            compressor.compress_next(&buf).unwrap();
+        }
+        compressor.done().unwrap();
+        compressor.into_inner().into_inner()
+    }
+
+    fn decompress_v1(data: Vec<u8>, num_colors: usize) -> Vec<RGB> {
+        let mut decompressor = SequentialPointRecordDecompressor::new(Cursor::new(data));
+        decompressor.add_field_decompressor(v1::LasRGBDecompressor::default());
+        let mut buf = [0u8; 6];
+        (0..num_colors)
+            .map(|_| {
+                decompressor.decompress_next(&mut buf).unwrap();
+                RGB::unpack_from(&buf)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v1_roundtrip() {
+        let colors = v1_test_colors();
+        assert_eq!(decompress_v1(compress_v1(&colors), colors.len()), colors);
+    }
+
+    /// Encodes the colors like LASzip does in `LASwriteItemCompressed_RGB12_v1::write`
+    /// (laswriteitemcompressed_v1.cpp), each byte having its own context (0 to 5),
+    /// to check that our compressor and decompressor use the same format.
+    #[test]
+    fn v1_same_format_as_laszip() {
+        let colors = v1_test_colors();
+
+        // The first point is not compressed
+        let mut output = Cursor::new(Vec::<u8>::new());
+        let mut buf = [0u8; 6];
+        colors[0].pack_into(&mut buf);
+        output.write_all(&buf).unwrap();
+
+        let mut encoder = ArithmeticEncoder::new(output);
+        let mut byte_used = ArithmeticModelBuilder::new(64).build();
+        let mut ic_rgb = IntegerCompressorBuilder::new()
+            .bits(8)
+            .contexts(6)
+            .build_initialized();
+        for pair in colors.windows(2) {
+            let last = [pair[0].red, pair[0].green, pair[0].blue];
+            let item = [pair[1].red, pair[1].green, pair[1].blue];
+            let mut sym = 0;
+            for c in 0..3 {
+                sym |= u32::from(last[c] & 0x00FF != item[c] & 0x00FF) << (2 * c);
+                sym |= u32::from(last[c] & 0xFF00 != item[c] & 0xFF00) << (2 * c + 1);
+            }
+            encoder.encode_symbol(&mut byte_used, sym).unwrap();
+            for c in 0..3 {
+                let context = 2 * c as u32;
+                if sym & (1 << context) != 0 {
+                    let (last, item) = (i32::from(last[c] & 0xFF), i32::from(item[c] & 0xFF));
+                    ic_rgb.compress(&mut encoder, last, item, context).unwrap();
+                }
+                if sym & (1 << (context + 1)) != 0 {
+                    let (last, item) = (i32::from(last[c] >> 8), i32::from(item[c] >> 8));
+                    ic_rgb
+                        .compress(&mut encoder, last, item, context + 1)
+                        .unwrap();
+                }
+            }
+        }
+        encoder.done().unwrap();
+        let laszip_data = encoder.into_inner().into_inner();
+
+        assert!(compress_v1(&colors) == laszip_data);
+        assert_eq!(decompress_v1(laszip_data, colors.len()), colors);
+    }
 
     #[test]
     fn lower_red_changed() {
