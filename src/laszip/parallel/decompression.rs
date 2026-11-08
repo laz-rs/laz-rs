@@ -1,13 +1,32 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use rayon::prelude::*;
 
-use crate::buffer::{buffer_len, read_exact_into_vec, try_resize};
+use crate::buffer::read_exact_into_vec;
 use crate::las::selective::DecompressionSelection;
 use crate::laszip::chunk_table::{ChunkTable, ChunkTableEntry};
 use crate::laszip::details::record_decompressor_from_laz_items;
 use crate::laszip::CompressorType;
+use crate::record::RecordDecompressor;
 use crate::{LasZipError, LazVlr};
+
+/// A chunk whose decompression started, but which still has points to decompress.
+///
+/// Its points are decompressed only when requested: the point count of a chunk
+/// comes from the data, decompressing them all upfront could take a lot of time and memory.
+struct PartialChunk {
+    decompressor: Box<dyn RecordDecompressor<Cursor<Vec<u8>>> + Send + Sync>,
+    num_points_left: u64,
+}
+
+impl PartialChunk {
+    /// Decompresses the next points of the chunk, `out` must not hold more than the points left
+    fn decompress(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        self.decompressor.decompress_many(out)?;
+        self.num_points_left -= (out.len() / self.decompressor.record_size()) as u64;
+        Ok(())
+    }
+}
 
 /// Laszip decompressor, that can decompress data using multiple threads
 ///
@@ -19,8 +38,8 @@ pub struct ParLasZipDecompressor<R> {
     last_chunk_read: isize,
     /// Position of the first compressed point.
     start_of_data: u64,
-    // Same idea as in ParLasZipCompressor.
-    rest: std::io::Cursor<Vec<u8>>,
+    /// The last chunk read, if not all its points were decompressed
+    current_chunk: Option<PartialChunk>,
     // `internal_buffer` is used to hold the chunks to be decompressed
     // after copying them from the source.
     // Each thread will receive a chunk of this buffer to decompress it.
@@ -66,7 +85,7 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
             source,
             vlr,
             chunk_table,
-            rest: std::io::Cursor::new(vec![]),
+            current_chunk: None,
             internal_buffer: vec![],
             last_chunk_read: -1,
             start_of_data,
@@ -82,31 +101,21 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
         let point_size = self.vlr.items_size() as usize;
         assert_eq!(out.len() % point_size, 0);
 
-        let num_bytes_in_rest = self.rest.get_ref().len() - self.rest.position() as usize;
-        debug_assert!(num_bytes_in_rest % point_size == 0);
-
-        let (out_rest, out_decompress) = if num_bytes_in_rest >= out.len() {
-            (out, &mut [] as &mut [u8])
-        } else {
-            out.split_at_mut(num_bytes_in_rest)
-        };
-
-        // 1. Copy the data from our rest into the caller's buffer
-        if !out_rest.is_empty() {
-            self.rest.read(out_rest)?;
-        }
+        // 1. The first points are the ones left in the current chunk
+        let mut current_chunk = self.current_chunk.take();
+        let num_points_from_current_chunk = current_chunk.as_ref().map_or(0, |chunk| {
+            chunk.num_points_left.min((out.len() / point_size) as u64)
+        }) as usize;
+        let (out_current_chunk, out_decompress) =
+            out.split_at_mut(num_points_from_current_chunk * point_size);
 
         if out_decompress.is_empty() {
+            if let Some(chunk) = current_chunk.as_mut() {
+                chunk.decompress(out_current_chunk)?;
+            }
+            self.current_chunk = current_chunk.filter(|chunk| chunk.num_points_left > 0);
             return Ok(());
         }
-
-        debug_assert_eq!(
-            self.rest.position() as usize,
-            self.rest.get_mut().len(),
-            "Rest buffer not completely consumed"
-        );
-        self.rest.get_mut().clear();
-        self.rest.set_position(0);
 
         // 2. Find out how many chunks we have to decompress
         // and load their compressed bytes in our internal buffer
@@ -141,10 +150,10 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
         )?;
 
-        // 3. Decompress
-        // The idea is that if we have `n` chunks to decompress
-        // we decompress `n-1` 'normally', and we do something special for the
-        // last chunk as we have to handle the `rest`.
+        // 3. Decompress, in parallel:
+        // - the points left in the current chunk,
+        // - the `n - 1` first chunks
+        // - the `n` chunk, but only the points requested, it becomes the current chunk.
         //
         // We start by splitting all the buffers in two, one for the so called `n-1` chunks
         // and one for the `n` chunk.
@@ -159,48 +168,51 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
             out_decompress.split_at_mut(num_points_in_head_chunks * point_size);
 
         // These are to make the borrow checker happy, self is not `Send`.
-        let rest = &mut self.rest;
         let vlr = &self.vlr;
         let selection = self.selection;
-        let chunk_table_len = self.chunk_table.len();
 
-        let (res1, res2) = rayon::join(
-            || -> crate::Result<()> {
-                par_decompress_selective(
-                    head_chunks,
-                    head_output,
-                    &vlr,
-                    head_chunks_table,
-                    selection,
+        let (current_chunk_result, (head_result, tail_result)) = rayon::join(
+            || match current_chunk.as_mut() {
+                Some(chunk) => chunk.decompress(out_current_chunk),
+                None => Ok(()),
+            },
+            || {
+                rayon::join(
+                    || -> crate::Result<()> {
+                        par_decompress_selective(
+                            head_chunks,
+                            head_output,
+                            vlr,
+                            head_chunks_table,
+                            selection,
+                        )
+                    },
+                    || -> crate::Result<Option<PartialChunk>> {
+                        let mut chunk_bytes = Vec::new();
+                        chunk_bytes
+                            .try_reserve_exact(tail_chunk.len())
+                            .map_err(std::io::Error::from)?;
+                        chunk_bytes.extend_from_slice(tail_chunk);
+                        let mut decompressor = record_decompressor_from_laz_items(
+                            vlr.items(),
+                            Cursor::new(chunk_bytes),
+                        )?;
+                        decompressor.set_selection(selection);
+                        decompressor.decompress_many(tail_output)?;
+                        // The output did not have more points than the chunk
+                        let num_points_left =
+                            tail_chunk_entry.point_count - (tail_output.len() / point_size) as u64;
+                        Ok((num_points_left > 0).then_some(PartialChunk {
+                            decompressor,
+                            num_points_left,
+                        }))
+                    },
                 )
             },
-            || -> crate::Result<()> {
-                let mut last_src = std::io::Cursor::new(tail_chunk);
-                let mut decompressor =
-                    record_decompressor_from_laz_items(&vlr.items(), &mut last_src)?;
-                decompressor.set_selection(selection);
-                // Decompress what we can in the caller's buffer
-                decompressor.decompress_many(tail_output)?;
-                // Then, decompress what we did not, into our rest buffer
-                let num_bytes_left = buffer_len(tail_chunk_entry.point_count, point_size as u64)?
-                    .saturating_sub(tail_output.len());
-                if !vlr.uses_variable_size_chunks() && end_index == chunk_table_len {
-                    // When fixed-size chunks are used, for the last chunk, the number of point
-                    // is unknown, so we have to decompress it until an end of file appears
-                    try_resize(rest.get_mut(), num_bytes_left)?;
-                    let num_actually_decompressed =
-                        decompressor.decompress_until_end_of_file(rest.get_mut())?;
-                    rest.get_mut().resize(num_actually_decompressed, 0u8);
-                } else {
-                    try_resize(rest.get_mut(), num_bytes_left)?;
-                    decompressor.decompress_many(rest.get_mut())?;
-                }
-                rest.set_position(0);
-                Ok(())
-            },
         );
-        res1?;
-        res2?;
+        current_chunk_result?;
+        head_result?;
+        self.current_chunk = tail_result?;
 
         self.last_chunk_read += num_chunks_to_decompress as isize;
         Ok(())
@@ -208,9 +220,7 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
 
     /// Seeks to the position of the point at the given index
     pub fn seek(&mut self, index: u64) -> crate::Result<()> {
-        // Throw away what's in the rest buffer
-        self.rest.set_position(0);
-        self.rest.get_mut().clear();
+        self.current_chunk = None;
 
         let chunk_info = self.chunk_table.chunk_of_point(index);
 
@@ -222,49 +232,39 @@ impl<R: Read + Seek> ParLasZipDecompressor<R> {
             }
         };
 
+        let chunk_entry = self.chunk_table[chunk_of_point];
         let start_of_chunk_pos = self.start_of_data + byte_offset;
         self.source.seek(SeekFrom::Start(start_of_chunk_pos))?;
+        let mut chunk_bytes = Vec::new();
         read_exact_into_vec(
             &mut self.source,
-            &mut self.internal_buffer,
-            self.chunk_table[chunk_of_point].byte_count as usize,
+            &mut chunk_bytes,
+            usize::try_from(chunk_entry.byte_count)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
         )?;
-
-        // Completely decompress the chunk
-        let num_bytes = match self.vlr.num_bytes_in_decompressed_chunk()? {
-            crate::laszip::vlr::DecompressedChunkSize::Fixed { num_bytes } => num_bytes,
-            crate::laszip::vlr::DecompressedChunkSize::Variable {
-                num_bytes_per_point,
-            } => buffer_len(
-                self.chunk_table[chunk_of_point].point_count,
-                num_bytes_per_point as u64,
-            )?,
-        };
-        try_resize(self.rest.get_mut(), num_bytes)?;
-        let mut decompressor = record_decompressor_from_laz_items(
-            self.vlr.items(),
-            std::io::Cursor::new(&self.internal_buffer),
-        )?;
-        let is_last_chunk = chunk_of_point == (self.chunk_table.len() - 1);
-        if is_last_chunk {
-            let num_bytes_decompressed =
-                decompressor.decompress_until_end_of_file(self.rest.get_mut())?;
-            let num_points_in_last_chunk = num_bytes_decompressed / self.vlr.items_size() as usize;
-            let pos_in_chunk = index - first_point;
-            if pos_in_chunk as usize >= num_points_in_last_chunk as usize {
-                // Make the rest appear as fully consumed to
-                // force EOF error on next decompression
-                self.rest.set_position(self.rest.get_ref().len() as u64);
-                return Ok(());
-            }
-        } else {
-            decompressor.decompress_many(self.rest.get_mut())?;
-        }
-        // This effectively discard points that were
-        // before the one we just seeked to
-        let pos_in_chunk = index - first_point;
-        self.rest.set_position(pos_in_chunk * self.vlr.items_size());
+        let mut decompressor =
+            record_decompressor_from_laz_items(self.vlr.items(), Cursor::new(chunk_bytes))?;
+        decompressor.set_selection(self.selection);
         self.last_chunk_read = chunk_of_point as isize;
+
+        // Decompress (and discard) the points before the one we seek to
+        let pos_in_chunk = index - first_point;
+        let mut point = vec![0u8; decompressor.record_size()];
+        for _ in 0..pos_in_chunk {
+            if let Err(error) = decompressor.decompress_next(&mut point) {
+                // With fixed-size chunks, the point count of the last chunk is not the real one,
+                // so the point may not exist, in which case the next decompression fails.
+                let is_last_chunk = chunk_of_point == self.chunk_table.len() - 1;
+                if is_last_chunk && error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+        }
+        self.current_chunk = Some(PartialChunk {
+            decompressor,
+            num_points_left: chunk_entry.point_count - pos_in_chunk,
+        });
         Ok(())
     }
 

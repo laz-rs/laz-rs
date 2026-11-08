@@ -532,13 +532,7 @@ impl LazVlr {
     #[inline]
     pub(crate) fn num_bytes_in_decompressed_chunk(&self) -> std::io::Result<DecompressedChunkSize> {
         if self.uses_variable_size_chunks() {
-            let num_bytes_per_point = self
-                .items_size()
-                .try_into()
-                .expect("u64 does not fit in a usize");
-            Ok(DecompressedChunkSize::Variable {
-                num_bytes_per_point,
-            })
+            Ok(DecompressedChunkSize::Variable)
         } else {
             let num_bytes =
                 crate::buffer::buffer_len(u64::from(self.chunk_size), self.items_size())?;
@@ -549,8 +543,11 @@ impl LazVlr {
 
 #[cfg(feature = "parallel")]
 pub(crate) enum DecompressedChunkSize {
-    Fixed { num_bytes: usize },
-    Variable { num_bytes_per_point: usize },
+    Fixed {
+        num_bytes: usize,
+    },
+    /// Each chunk has its own number of points
+    Variable,
 }
 
 #[cfg(feature = "parallel")]

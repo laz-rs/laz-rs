@@ -607,10 +607,9 @@ fn test_par_huge_chunk_size() {
         .unwrap()
         .build();
     let point_size = vlr.items_size() as usize;
+    let points = test_points(10, point_size);
     let mut compressor = LasZipCompressor::new(Cursor::new(Vec::<u8>::new()), vlr).unwrap();
-    compressor
-        .compress_many(&vec![0u8; 10 * point_size])
-        .unwrap();
+    compressor.compress_many(&points).unwrap();
     compressor.done().unwrap();
     let data = compressor.into_inner().into_inner();
 
@@ -623,13 +622,20 @@ fn test_par_huge_chunk_size() {
     let result = ParLasZipCompressor::new(Cursor::new(Vec::<u8>::new()), hostile_vlr.clone());
     assert!(is_out_of_memory(result));
 
-    let mut point = vec![0u8; point_size];
+    // The decompressor only decompresses the points requested, not the whole chunk
+    let mut decompressed = vec![0u8; points.len()];
     let mut decompressor =
         ParLasZipDecompressor::new(Cursor::new(data.clone()), hostile_vlr.clone()).unwrap();
-    assert!(is_out_of_memory(decompressor.decompress_many(&mut point)));
+    for point in decompressed.chunks_exact_mut(point_size) {
+        decompressor.decompress_many(point).unwrap();
+    }
+    assert!(decompressed == points);
 
+    let mut point = vec![0u8; point_size];
     let mut decompressor = ParLasZipDecompressor::new(Cursor::new(data), hostile_vlr).unwrap();
-    assert!(is_out_of_memory(decompressor.seek(0)));
+    decompressor.seek(5).unwrap();
+    decompressor.decompress_many(&mut point).unwrap();
+    assert!(point == points[5 * point_size..6 * point_size]);
 }
 
 /// Returns the vlr (fixed-size chunks of 100 points), the points,
@@ -705,4 +711,418 @@ fn test_par_decompress_chunk_table_bigger_than_data() {
     }];
     let result = crate::par_decompress(&compressed[8..], &mut decompressed, &vlr, &hostile_table);
     assert!(is_unexpected_eof(result));
+}
+
+/// Points whose bytes change from one point to the next
+fn test_points(num_points: usize, point_size: usize) -> Vec<u8> {
+    (0..num_points * point_size)
+        .map(|i| (i * 7 % 251) as u8)
+        .collect()
+}
+
+/// Returns the vlr, the points, and the points compressed in chunks of `chunk_sizes` points
+fn compress_in_variable_chunks(
+    point_format: u8,
+    chunk_sizes: &[usize],
+) -> (crate::LazVlr, Vec<u8>, Vec<u8>) {
+    use crate::laszip::{LazItemRecordBuilder, LazVlrBuilder};
+    use crate::LasZipCompressor;
+
+    let items = LazItemRecordBuilder::default_for_point_format_id(point_format, 0).unwrap();
+    let vlr = LazVlrBuilder::new(items).with_variable_chunk_size().build();
+    let point_size = vlr.items_size() as usize;
+    let points = test_points(chunk_sizes.iter().sum(), point_size);
+    let mut rest = points.as_slice();
+    let chunks = chunk_sizes.iter().map(|n| {
+        let (chunk, tail) = rest.split_at(n * point_size);
+        rest = tail;
+        chunk
+    });
+    let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr.clone()).unwrap();
+    compressor.compress_chunks(chunks).unwrap();
+    compressor.done().unwrap();
+    (vlr, points, compressor.into_inner().into_inner())
+}
+
+/// A chunk without points must not be added to the chunk table
+#[test]
+fn test_no_empty_chunk_in_chunk_table() {
+    use crate::laszip::{ChunkTable, LazItemRecordBuilder, LazVlrBuilder};
+    use crate::LasZipCompressor;
+
+    let point_counts = |vlr: &crate::LazVlr, data: &[u8]| {
+        let chunk_table = ChunkTable::read_from(Cursor::new(data), vlr).unwrap();
+        chunk_table
+            .as_ref()
+            .iter()
+            .map(|entry| entry.point_count)
+            .collect::<Vec<_>>()
+    };
+
+    for point_format in [0, 6] {
+        // compress_chunks finishes each chunk
+        let (vlr, _, data) = compress_in_variable_chunks(point_format, &[30, 50, 20]);
+        assert_eq!(point_counts(&vlr, &data), [30, 50, 20]);
+
+        // No points at all
+        for vlr in [
+            vlr.clone(),
+            LazVlrBuilder::new(
+                LazItemRecordBuilder::default_for_point_format_id(point_format, 0).unwrap(),
+            )
+            .build(),
+        ] {
+            let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr.clone()).unwrap();
+            compressor.done().unwrap();
+            let data = compressor.into_inner().into_inner();
+            assert!(point_counts(&vlr, &data).is_empty());
+        }
+    }
+}
+
+/// Layered (de)compressors have one context per scanner channel,
+/// created when the channel is first used.
+#[test]
+fn test_scanner_channel_switches_roundtrip() {
+    use crate::laszip::{LazItemRecordBuilder, LazVlr};
+    use crate::{LasZipCompressor, LasZipDecompressor};
+
+    for items in [
+        LazItemRecordBuilder::version_3_of::<crate::las::Point10>(3),
+        LazItemRecordBuilder::version_4_of::<crate::las::Point10>(3),
+    ] {
+        let vlr = LazVlr::from_laz_items(items);
+        let point_size = vlr.items_size() as usize;
+        let mut points = test_points(200, point_size);
+        // Channels: 0, 2, 0, 3, 1, 2... (bits 4 and 5 of the 16th byte)
+        for (i, point) in points.chunks_exact_mut(point_size).enumerate() {
+            let channel = [0u8, 2, 0, 3, 1, 2][(i / 7) % 6];
+            point[15] = (point[15] & !0b0011_0000) | (channel << 4);
+        }
+
+        let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr.clone()).unwrap();
+        compressor.compress_many(&points).unwrap();
+        compressor.done().unwrap();
+        let compressed = Cursor::new(compressor.into_inner().into_inner());
+
+        let mut decompressed = vec![0u8; points.len()];
+        let mut decompressor = LasZipDecompressor::new(compressed, vlr).unwrap();
+        decompressor.decompress_many(&mut decompressed).unwrap();
+        assert!(decompressed == points);
+    }
+}
+
+/// On a valid stream, a 16 bits symbol is always below 2^16,
+/// with corrupted data it may not, which must not be silently truncated.
+#[test]
+fn test_decoder_symbol_does_not_fit() {
+    use crate::decoders::ArithmeticDecoder;
+
+    // read_bits(32) starts by reading a 16 bits symbol, which is
+    // value / (length >> 16) = 0xFFFF0000 / 0xFFFF = 2^16
+    let mut decoder = ArithmeticDecoder::new(Cursor::new(vec![0xFF, 0xFF, 0, 0, 0, 0, 0, 0]));
+    decoder.read_init_bytes().unwrap();
+    let error = decoder.read_bits(32).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+/// Differences between values must wrap around (like in LASzip),
+/// instead of overflowing.
+#[test]
+fn test_wrapping_values_roundtrip() {
+    use crate::laszip::{LazItemRecordBuilder, LazVlr};
+    use crate::{LasZipCompressor, LasZipDecompressor};
+
+    fn roundtrip(items: Vec<crate::laszip::LazItem>, points: &[u8]) {
+        let vlr = LazVlr::from_laz_items(items);
+        let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr.clone()).unwrap();
+        compressor.compress_many(points).unwrap();
+        compressor.done().unwrap();
+        let compressed = Cursor::new(compressor.into_inner().into_inner());
+
+        let mut decompressed = vec![0u8; points.len()];
+        let mut decompressor = LasZipDecompressor::new(compressed, vlr).unwrap();
+        decompressor.decompress_many(&mut decompressed).unwrap();
+        assert!(decompressed == points);
+    }
+
+    // Point10 version 1: x and y jump between the extremes
+    let items = LazItemRecordBuilder::version_1_of::<crate::las::Point0>(0);
+    let mut points = vec![0u8; 3 * 20];
+    for (point, (x, y)) in points.chunks_exact_mut(20).zip([
+        (i32::MIN, i32::MAX),
+        (i32::MAX, i32::MIN),
+        (i32::MIN, i32::MAX),
+    ]) {
+        point[0..4].copy_from_slice(&x.to_le_bytes());
+        point[4..8].copy_from_slice(&y.to_le_bytes());
+    }
+    roundtrip(items, &points);
+
+    // Wavepacket offset (u64) and size (u32), in point format 4 and 9 (v3)
+    let offsets_and_sizes = [(1u64, 1u32), (1 << 63, 1), (u64::MAX, 1), (0, 1)];
+    for (point_format, wavepacket_start) in [(4u8, 28usize), (9, 30)] {
+        let items = LazItemRecordBuilder::default_for_point_format_id(point_format, 0).unwrap();
+        let point_size = items.iter().map(|item| item.size() as usize).sum::<usize>();
+        let mut points = vec![0u8; offsets_and_sizes.len() * point_size];
+        for (point, (offset, size)) in points.chunks_exact_mut(point_size).zip(offsets_and_sizes) {
+            let wavepacket = &mut point[wavepacket_start..];
+            wavepacket[1..9].copy_from_slice(&offset.to_le_bytes());
+            wavepacket[9..13].copy_from_slice(&size.to_le_bytes());
+        }
+        roundtrip(items, &points);
+    }
+}
+
+/// Counts are u32 in the chunk table, they must not be read as negative i32
+#[test]
+fn test_chunk_table_counts_above_i32_max() {
+    use crate::laszip::{ChunkTable, ChunkTableEntry};
+
+    let mut chunk_table = ChunkTable::default();
+    chunk_table.push(ChunkTableEntry {
+        point_count: 10,
+        byte_count: 3_000_000_000,
+    });
+    chunk_table.push(ChunkTableEntry {
+        point_count: 3_000_000_000,
+        byte_count: 20,
+    });
+    let mut data = Cursor::new(Vec::<u8>::new());
+    chunk_table.write(&mut data, true).unwrap();
+    data.set_position(0);
+
+    let read = ChunkTable::read(&mut data, true).unwrap();
+    let counts = |table: &ChunkTable| {
+        table
+            .as_ref()
+            .iter()
+            .map(|entry| (entry.point_count, entry.byte_count))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(&read), counts(&chunk_table));
+}
+
+/// With variable-size chunks, the position of a point in its chunk
+/// is not `index % chunk_size`.
+#[test]
+fn test_seek_variable_size_chunks() {
+    use crate::LasZipDecompressor;
+
+    for point_format in [0, 6] {
+        let (vlr, points, data) = compress_in_variable_chunks(point_format, &[30, 50, 20]);
+        let point_size = vlr.items_size() as usize;
+        let mut point = vec![0u8; point_size];
+        for index in [0usize, 29, 30, 45, 80, 99] {
+            let expected = &points[index * point_size..(index + 1) * point_size];
+
+            let mut decompressor =
+                LasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+            decompressor.seek(index as u64).unwrap();
+            decompressor.decompress_one(&mut point).unwrap();
+            assert_eq!(
+                point, expected,
+                "point format {point_format}, index {index}"
+            );
+
+            #[cfg(feature = "parallel")]
+            {
+                let mut decompressor =
+                    crate::ParLasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+                decompressor.seek(index as u64).unwrap();
+                decompressor.decompress_many(&mut point).unwrap();
+                assert_eq!(
+                    point, expected,
+                    "point format {point_format}, index {index}"
+                );
+            }
+        }
+    }
+}
+
+/// The chunk table may describe fewer chunks than there are, or fewer points than requested.
+#[test]
+fn test_decompress_more_points_than_chunk_table() {
+    use crate::laszip::ChunkTable;
+    use crate::LasZipDecompressor;
+
+    for point_format in [0, 6] {
+        let (vlr, points, data) = compress_in_variable_chunks(point_format, &[30, 50, 20]);
+
+        // Rewrite the chunk table with only the first 2 chunks
+        let chunk_table = ChunkTable::read_from(Cursor::new(&data), &vlr).unwrap();
+        let offset = i64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+        let mut short_table = ChunkTable::default();
+        short_table.push(chunk_table[0]);
+        short_table.push(chunk_table[1]);
+        let mut data = data[..offset].to_vec();
+        short_table.write_to(&mut data, &vlr).unwrap();
+
+        let mut decompressed = vec![0u8; points.len()];
+        let mut decompressor = LasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+        let result = decompressor.decompress_many(&mut decompressed);
+        assert!(result.is_err(), "point format {point_format}");
+
+        #[cfg(feature = "parallel")]
+        {
+            let mut decompressor =
+                crate::ParLasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+            let result = decompressor.decompress_many(&mut decompressed);
+            assert!(result.is_err(), "point format {point_format}");
+        }
+    }
+}
+
+/// Appending to a file said to have no points overwrites all its chunks.
+#[test]
+fn test_append_to_zero_points() {
+    use crate::laszip::{LazItemRecordBuilder, LazVlrBuilder};
+    use crate::{LasZipAppender, LasZipCompressor, LasZipDecompressor};
+
+    let items = LazItemRecordBuilder::default_for_point_format_id(0, 0).unwrap();
+    let vlr = LazVlrBuilder::new(items).with_fixed_chunk_size(100).build();
+    let point_size = vlr.items_size() as usize;
+    let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr.clone()).unwrap();
+    compressor
+        .compress_many(&test_points(250, point_size))
+        .unwrap();
+    compressor.done().unwrap();
+    let data = compressor.into_inner().into_inner();
+    let new_points = test_points(10, point_size)
+        .iter()
+        .map(|b| b.wrapping_add(1))
+        .collect::<Vec<u8>>();
+
+    let check = |data: Vec<u8>| {
+        let mut decompressed = vec![0u8; new_points.len()];
+        let mut decompressor = LasZipDecompressor::new(Cursor::new(data), vlr.clone()).unwrap();
+        decompressor.decompress_many(&mut decompressed).unwrap();
+        assert!(decompressed == new_points);
+    };
+
+    let mut appender = LasZipAppender::new(Cursor::new(data.clone()), vlr.clone(), 0).unwrap();
+    appender.compress_many(&new_points).unwrap();
+    appender.done().unwrap();
+    check(appender.into_inner().into_inner());
+
+    #[cfg(feature = "parallel")]
+    {
+        let mut appender =
+            crate::ParLasZipAppender::new(Cursor::new(data), vlr.clone(), 0).unwrap();
+        appender.compress_many(&new_points).unwrap();
+        appender.done().unwrap();
+        check(appender.into_inner().into_inner());
+    }
+}
+
+/// The parallel compressor cannot use `compress_many` with variable-size chunks,
+/// so the kept points of the last chunk must be compressed as a chunk.
+#[cfg(feature = "parallel")]
+#[test]
+fn test_par_append_variable_size_chunks() {
+    use crate::{LasZipDecompressor, ParLasZipAppender};
+
+    for point_format in [0, 6] {
+        let (vlr, points, data) = compress_in_variable_chunks(point_format, &[30, 50, 20]);
+        let point_size = vlr.items_size() as usize;
+        let new_points = test_points(10, point_size)
+            .iter()
+            .map(|b| b.wrapping_add(1))
+            .collect::<Vec<u8>>();
+
+        let mut appender = ParLasZipAppender::new(Cursor::new(data), vlr.clone(), 100).unwrap();
+        appender.compress_chunks([new_points.as_slice()]).unwrap();
+        appender.done().unwrap();
+
+        let mut decompressed = vec![0u8; points.len() + new_points.len()];
+        let mut decompressor =
+            LasZipDecompressor::new(Cursor::new(appender.into_inner().into_inner()), vlr).unwrap();
+        decompressor.decompress_many(&mut decompressed).unwrap();
+        assert!(decompressed[..points.len()] == points);
+        assert!(decompressed[points.len()..] == new_points);
+    }
+}
+
+/// A buffer smaller than a point is an error.
+#[test]
+fn test_buffer_smaller_than_point() {
+    use crate::{LasZipCompressor, LasZipDecompressor};
+
+    let (vlr, _, data) = compress_in_variable_chunks(0, &[30]);
+    let mut point = vec![0u8; vlr.items_size() as usize - 1];
+
+    let mut decompressor = LasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+    let error = decompressor.decompress_one(&mut point).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+    let mut compressor = LasZipCompressor::new(Cursor::new(vec![]), vlr).unwrap();
+    let error = compressor.compress_one(&point).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// PointWise compression has only one chunk, even if the vlr says chunks have a variable size.
+#[test]
+fn test_point_wise_ignores_chunk_size() {
+    use crate::las::file::{read_header_and_vlrs, SimpleReader};
+    use crate::laszip::LazVlr;
+    use crate::LasZipDecompressor;
+
+    let mut las_reader =
+        SimpleReader::new(File::open("tests/data/point-version-1-point-wise.las").unwrap())
+            .unwrap();
+    let mut expected = vec![];
+    las_reader.read_to_end(&mut expected).unwrap();
+
+    let mut laz_file = File::open("tests/data/point-version-1-point-wise.laz").unwrap();
+    let (_, vlr) = read_header_and_vlrs(&mut laz_file).unwrap();
+    // A chunk size of 0 on disk means variable-size chunks
+    let mut vlr_data = vec![];
+    vlr.unwrap().write_to(&mut vlr_data).unwrap();
+    vlr_data[12..16].copy_from_slice(&0u32.to_le_bytes());
+    let vlr = LazVlr::read_from(vlr_data.as_slice()).unwrap();
+    assert!(vlr.uses_variable_size_chunks());
+
+    let mut decompressed = vec![0u8; expected.len()];
+    let mut decompressor = LasZipDecompressor::new(laz_file, vlr).unwrap();
+    decompressor.decompress_many(&mut decompressed).unwrap();
+    assert!(decompressed == expected);
+}
+
+/// The parallel decompressor keeps the last chunk it read, to decompress its other points
+/// on the next calls.
+#[cfg(feature = "parallel")]
+#[test]
+fn test_par_decompress_many_irregular_sizes() {
+    use crate::ParLasZipDecompressor;
+
+    let fixed = par_test_data(250);
+    let variable = compress_in_variable_chunks(6, &[30, 50, 20, 1, 99]);
+    for (vlr, points, data) in [fixed, variable] {
+        let point_size = vlr.items_size() as usize;
+        let num_points = points.len() / point_size;
+
+        let mut decompressor = ParLasZipDecompressor::new(Cursor::new(&data), vlr.clone()).unwrap();
+        let mut decompressed = vec![0u8; points.len()];
+        let mut start = 0;
+        for num in [1, 7, 64, 3, 100, 29].into_iter().cycle() {
+            let end = (start + num).min(num_points);
+            decompressor
+                .decompress_many(&mut decompressed[start * point_size..end * point_size])
+                .unwrap();
+            start = end;
+            if start == num_points {
+                break;
+            }
+        }
+        assert!(decompressed == points);
+        let mut point = vec![0u8; point_size];
+        assert!(decompressor.decompress_many(&mut point).is_err());
+
+        // Seek, then read across chunks
+        let mut decompressor = ParLasZipDecompressor::new(Cursor::new(&data), vlr).unwrap();
+        decompressor.seek(95).unwrap();
+        let mut decompressed = vec![0u8; 100 * point_size];
+        decompressor.decompress_many(&mut decompressed).unwrap();
+        assert!(decompressed == points[95 * point_size..195 * point_size]);
+    }
 }
