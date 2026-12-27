@@ -601,29 +601,29 @@ mod v3_v4 {
     // Each layer has its own decoder that holds the compressed data
     // to be decoded
     struct Point6Decoders {
-        channel_returns_xy: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        z: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        classification: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        flags: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        intensity: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        scan_angle: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        user_data: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        point_source: ArithmeticDecoder<Cursor<Vec<u8>>>,
-        gps_time: ArithmeticDecoder<Cursor<Vec<u8>>>,
+        channel_returns_xy: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        z: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        classification: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        flags: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        intensity: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        scan_angle: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        user_data: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        point_source: ArithmeticDecoder<crate::bytes::LayerBytes>,
+        gps_time: ArithmeticDecoder<crate::bytes::LayerBytes>,
     }
 
     impl Default for Point6Decoders {
         fn default() -> Self {
             Self {
-                channel_returns_xy: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                z: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                classification: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                flags: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                intensity: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                scan_angle: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                user_data: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                point_source: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
-                gps_time: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
+                channel_returns_xy: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                z: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                classification: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                flags: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                intensity: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                scan_angle: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                user_data: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                point_source: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
+                gps_time: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
             }
         }
     }
@@ -2043,8 +2043,9 @@ mod v3_v4 {
             encoder.done().unwrap();
 
             let mut decompressor = LasPoint6DecompressorImpl::<4>::default();
-            decompressor.decoders.gps_time =
-                ArithmeticDecoder::new(Cursor::new(encoder.into_inner().into_inner()));
+            let source = decompressor.decoders.gps_time.get_mut();
+            *source.restart() = encoder.into_inner().into_inner();
+            source.start();
             decompressor.decoders.gps_time.read_init_bytes().unwrap();
             let err = decompressor.read_gps_time().unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);

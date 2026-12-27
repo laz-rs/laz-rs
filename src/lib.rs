@@ -130,6 +130,7 @@ pub mod packers;
 pub mod record;
 
 mod buffer;
+mod bytes;
 mod byteslice;
 pub mod errors;
 pub mod las;

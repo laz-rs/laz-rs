@@ -138,10 +138,50 @@ criterion_group!(
     point_3_v2_record_compression_benchmark
 );
 
+fn decompression_benchmark(c: &mut Criterion) {
+    // Generated points whose coordinates and intensity vary, so that the symbols
+    // are not trivial to predict.
+    const NUM_POINTS: usize = 100_000;
+    for format_id in [0u8, 1, 3, 6, 7] {
+        let items = laz::LazItemRecordBuilder::default_for_point_format_id(format_id, 0).unwrap();
+        let vlr = laz::LazVlr::from_laz_items(items);
+        let point_size = vlr.items_size() as usize;
+        let mut points = vec![0u8; NUM_POINTS * point_size];
+        let mut state = 1u32;
+        for (i, point) in points.chunks_exact_mut(point_size).enumerate() {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let noise = (state >> 16) as i32;
+            let xyz = [i as i32 * 40 + noise % 64, noise % 512, noise % 2048];
+            for (dst, value) in point.chunks_exact_mut(4).zip(xyz) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+            point[12..14].copy_from_slice(&((noise % 1024) as u16).to_le_bytes());
+            // One return of one
+            point[14] = if format_id >= 6 { 0x11 } else { 0x09 };
+        }
+
+        let mut compressed = Cursor::new(Vec::<u8>::new());
+        laz::compress_buffer(&mut compressed, &points, vlr.clone()).unwrap();
+        let compressed = compressed.into_inner();
+
+        c.bench_function(&format!("decompress_point_format_{format_id}"), |b| {
+            b.iter(|| {
+                laz::decompress_buffer(&compressed, &mut points, vlr.clone()).unwrap();
+            });
+        });
+    }
+}
+
+criterion_group!(
+    name = decompression;
+    config = Criterion::default().sample_size(20);
+    targets = decompression_benchmark
+);
+
 criterion_group!(
     fields_unpacking,
     point_0_unpack_checked_benchmark,
     point_0_unpack_unchecked_benchmark
 );
 
-criterion_main!(version_2_point_formats, fields_unpacking);
+criterion_main!(version_2_point_formats, decompression, fields_unpacking);

@@ -210,7 +210,7 @@ mod v3_v4 {
     // Here VERSION refers to the las compression version, so either 3 or 4
     pub struct LasExtraByteDecompressorImpl<const VERSION: usize> {
         // Each extra bytes has is own layer, thus its own decoder
-        decoders: Vec<ArithmeticDecoder<Cursor<Vec<u8>>>>,
+        decoders: Vec<ArithmeticDecoder<crate::bytes::LayerBytes>>,
         num_bytes_per_layer: Vec<u32>,
         is_requested: Vec<bool>,
         should_load_bytes: Vec<bool>,
@@ -225,7 +225,7 @@ mod v3_v4 {
         pub fn new(count: usize) -> Self {
             Self {
                 decoders: (0..count)
-                    .map(|_i| ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())))
+                    .map(|_i| ArithmeticDecoder::new(crate::bytes::LayerBytes::default()))
                     .collect(),
                 num_bytes_per_layer: vec![0; count],
                 is_requested: vec![true; count],

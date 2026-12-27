@@ -1,3 +1,9 @@
+# Unreleased
+
+- Faster decompression: symbols are searched, and the decoder refilled, without
+  unpredictable branches, and the layers of the point formats >= 6 are read from
+  a padded buffer
+
 # 0.14.0
 
 - Fix decompression of RGB12 version 1: when the upper byte of a color changed,

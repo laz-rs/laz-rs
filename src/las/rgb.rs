@@ -541,7 +541,7 @@ pub mod v2 {
         }
     }
 
-    pub(crate) fn decompress_rgb_using<R: Read>(
+    pub(crate) fn decompress_rgb_using<R: crate::bytes::ByteSource>(
         decoder: &mut ArithmeticDecoder<R>,
         models: &mut RGBModels,
         last: &RGB,
@@ -688,7 +688,7 @@ mod v3_v4 {
 
     // Here VERSION refers to the las compression version, so either 3 or 4
     pub struct LasRGBDecompressorImpl<const VERSION: usize> {
-        decoder: ArithmeticDecoder<Cursor<Vec<u8>>>,
+        decoder: ArithmeticDecoder<crate::bytes::LayerBytes>,
         /// True if the user requested to decompress and if
         /// the compressed data changed (is not the same value for all
         /// points)
@@ -708,7 +708,7 @@ mod v3_v4 {
     impl<const VERSION: usize> Default for LasRGBDecompressorImpl<VERSION> {
         fn default() -> Self {
             Self {
-                decoder: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
+                decoder: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
                 should_decompress: false,
                 is_requested: true,
                 layer_size: 0,

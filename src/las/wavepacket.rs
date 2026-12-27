@@ -135,20 +135,8 @@ pub mod v1 {
         }
     }
 
-    impl<R> FieldDecompressor<R> for LasWavepacketDecompressor
-    where
-        R: Read,
-    {
-        fn size_of_field(&self) -> usize {
-            LasWavepacket::SIZE
-        }
-
-        fn decompress_first(&mut self, src: &mut R, first_point: &mut [u8]) -> std::io::Result<()> {
-            self.last_wavepacket = read_and_unpack(src, first_point)?;
-            Ok(())
-        }
-
-        fn decompress_with(
+    impl LasWavepacketDecompressor {
+        pub(crate) fn decompress_next<R: crate::bytes::ByteSource>(
             &mut self,
             decoder: &mut ArithmeticDecoder<R>,
             buf: &mut [u8],
@@ -214,6 +202,28 @@ pub mod v1 {
             self.last_wavepacket = current_wavepacket;
 
             Ok(())
+        }
+    }
+
+    impl<R> FieldDecompressor<R> for LasWavepacketDecompressor
+    where
+        R: Read,
+    {
+        fn size_of_field(&self) -> usize {
+            LasWavepacket::SIZE
+        }
+
+        fn decompress_first(&mut self, src: &mut R, first_point: &mut [u8]) -> std::io::Result<()> {
+            self.last_wavepacket = read_and_unpack(src, first_point)?;
+            Ok(())
+        }
+
+        fn decompress_with(
+            &mut self,
+            decoder: &mut ArithmeticDecoder<R>,
+            buf: &mut [u8],
+        ) -> std::io::Result<()> {
+            self.decompress_next(decoder, buf)
         }
     }
 
@@ -406,7 +416,7 @@ mod v3_v4 {
     // Here VERSION refers to the las compression version, so either 3 or 4
     pub struct LasWavepacketDecompressorImpl<const VERSION: usize> {
         /// Holds the compressed bytes of the layer
-        decoder: ArithmeticDecoder<Cursor<Vec<u8>>>,
+        decoder: ArithmeticDecoder<crate::bytes::LayerBytes>,
         /// True if the user requested to decompress and if
         /// the compressed data changed (is not the same value for all
         /// points)
@@ -428,7 +438,7 @@ mod v3_v4 {
     impl<const VERSION: usize> Default for LasWavepacketDecompressorImpl<VERSION> {
         fn default() -> Self {
             Self {
-                decoder: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
+                decoder: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
                 should_decompress: false,
                 is_requested: true,
                 layer_size: 0,
@@ -510,7 +520,7 @@ mod v3_v4 {
                 context.decompressor.last_wavepacket = self.last_wavepackets[last_idx];
                 context
                     .decompressor
-                    .decompress_with(&mut self.decoder, current_point)?;
+                    .decompress_next(&mut self.decoder, current_point)?;
                 self.last_wavepackets[last_idx] = LasWavepacket::unpack_from(current_point);
             } else {
                 self.last_wavepackets[last_idx].pack_into(current_point);

@@ -87,9 +87,7 @@
 //                                                                           -
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
-use std::io::Read;
-
-use byteorder::ReadBytesExt;
+use crate::bytes::ByteSource;
 
 use crate::models;
 use crate::models::DM_LENGTH_SHIFT;
@@ -99,13 +97,13 @@ pub const AC_MAX_LENGTH: u32 = 0xFFFF_FFFF;
 // maximum AC interval length
 pub const AC_MIN_LENGTH: u32 = 0x0100_0000;
 
-pub struct ArithmeticDecoder<T: Read> {
+pub struct ArithmeticDecoder<T: ByteSource> {
     in_stream: T,
     value: u32,
     length: u32,
 }
 
-impl<T: Read> ArithmeticDecoder<T> {
+impl<T: ByteSource> ArithmeticDecoder<T> {
     pub fn new(in_stream: T) -> Self {
         Self {
             in_stream,
@@ -120,13 +118,14 @@ impl<T: Read> ArithmeticDecoder<T> {
     }
 
     pub fn read_init_bytes(&mut self) -> std::io::Result<()> {
-        let mut v = [0u8; 4];
-        self.in_stream.read_exact(&mut v)?;
+        self.reset();
+        let v = self.in_stream.first_bytes()?;
 
         self.value =
             u32::from(v[0]) << 24 | u32::from(v[1]) << 16 | u32::from(v[2]) << 8 | u32::from(v[3]);
         self.length = AC_MAX_LENGTH;
         if self.value >= self.length {
+            self.reset();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "ArithmeticDecoder value is not below its length",
@@ -135,6 +134,7 @@ impl<T: Read> ArithmeticDecoder<T> {
         Ok(())
     }
 
+    #[inline]
     pub fn decode_bit(&mut self, model: &mut models::ArithmeticBitModel) -> std::io::Result<u32> {
         let x = model.bit_0_prob * (self.length >> models::BM_LENGTH_SHIFT); // product l x p0
 
@@ -147,9 +147,7 @@ impl<T: Read> ArithmeticDecoder<T> {
             self.value -= x;
             self.length -= x;
         }
-        if self.length < AC_MIN_LENGTH {
-            self.renorm_dec_interval()?;
-        }
+        self.renorm_dec_interval()?;
         model.bits_until_update -= 1;
         if model.bits_until_update == 0 {
             model.update();
@@ -157,72 +155,47 @@ impl<T: Read> ArithmeticDecoder<T> {
         Ok(sym as u32)
     }
 
+    #[inline]
     pub fn decode_symbol(&mut self, model: &mut models::ArithmeticModel) -> std::io::Result<u32> {
-        let mut sym;
-        let mut n;
-        let mut x;
-        let mut y = self.length;
-        //this was a null ptr check
-        if !model.decoder_table.is_empty() {
-            // use table look-up for faster decoding
-            self.length >>= DM_LENGTH_SHIFT;
-            if self.length == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "ArithmeticDecoder length is zero",
-                ));
-            }
-            let dv = self.value / self.length;
-            let t = dv >> model.table_shift;
-
-            sym = model.decoder_table[t as usize]; // initial decision based on table look-up
-            n = model.decoder_table[t as usize + 1] + 1;
-
-            while n > sym + 1 {
-                // finish with bisection search
-                let k = (sym + n) >> 1;
-                if model.distribution[k as usize] > dv {
-                    n = k;
-                } else {
-                    sym = k;
-                }
-            }
-            // compute products
-            x = model.distribution[sym as usize] * self.length;
-            if sym != model.last_symbol {
-                y = model.distribution[sym as usize + 1] * self.length;
-            }
-        } else {
-            x = 0;
-            sym = 0;
-            self.length >>= DM_LENGTH_SHIFT;
-            n = model.symbols;
-            let mut k = n >> 1;
-
-            // Rust has no do-while
-            loop {
-                let z = self.length * model.distribution[k as usize];
-                if z > self.value {
-                    n = k;
-                    y = z; // value is smaller
-                } else {
-                    sym = k;
-                    x = z; // value is larger or equal
-                }
-                k = (sym + n) >> 1;
-                if k == sym {
-                    break;
-                }
-            }
+        let length = self.length >> DM_LENGTH_SHIFT;
+        let sym;
+        let x;
+        let y;
+        // SAFETY: `value < length` and `length >= AC_MIN_LENGTH` hold between
+        // calls: `read_init_bytes` checks the first, every decoding step keeps
+        // it, and a failed read restores both. So `length` is at least 2^9
+        // here, `dv` below 2^15 + 64 and `t` at most `table_size`. The model
+        // is laid out as `ArithmeticModel::tables` says, and
+        // `symbols_not_above` never passes its sentinels.
+        unsafe {
+            debug_assert!(self.value < self.length && self.length >= AC_MIN_LENGTH);
+            let distribution = model.tables.as_ptr();
+            let dv = self.value / length;
+            let from = if model.table_size > 0 {
+                let t = (dv >> model.table_shift) as usize;
+                debug_assert!(t <= model.table_size as usize);
+                *distribution.add(model.table_at() + t)
+            } else {
+                0
+            };
+            sym = from + models::symbols_not_above(distribution.add(from as usize + 1), dv);
+            debug_assert!(sym < model.symbols);
+            x = *distribution.add(sym as usize) * length;
+            let next = (*distribution.add(sym as usize + 1)).wrapping_mul(length);
+            y = if sym == model.last_symbol {
+                self.length
+            } else {
+                next
+            };
+            *model
+                .tables
+                .as_mut_ptr()
+                .add(model.counts_at() + sym as usize) += 1;
         }
-        // update interval
         self.value -= x;
         self.length = y - x;
 
-        if self.length < AC_MIN_LENGTH {
-            self.renorm_dec_interval()?;
-        }
-        model.symbol_count[sym as usize] += 1;
+        self.renorm_dec_interval()?;
         model.symbols_until_update -= 1;
         if model.symbols_until_update == 0 {
             model.update();
@@ -237,9 +210,7 @@ impl<T: Read> ArithmeticDecoder<T> {
         // update interval
         self.value -= self.length * sym;
 
-        if self.length < AC_MIN_LENGTH {
-            self.renorm_dec_interval()?;
-        }
+        self.renorm_dec_interval()?;
         Ok(sym)
     }
 
@@ -258,9 +229,7 @@ impl<T: Read> ArithmeticDecoder<T> {
             // update interval
             self.value -= self.length * sym;
 
-            if self.length < AC_MIN_LENGTH {
-                self.renorm_dec_interval()?;
-            }
+            self.renorm_dec_interval()?;
             Ok(sym)
         }
     }
@@ -272,9 +241,7 @@ impl<T: Read> ArithmeticDecoder<T> {
         let sym = self.value / self.length;
         // update interval
         self.value -= self.length * sym;
-        if self.length < AC_MIN_LENGTH {
-            self.renorm_dec_interval()?;
-        }
+        self.renorm_dec_interval()?;
         // Only corrupted data can lead to a bigger symbol
         if sym >= (1 << 8) {
             return Err(std::io::Error::new(
@@ -291,9 +258,7 @@ impl<T: Read> ArithmeticDecoder<T> {
         let sym = self.value / self.length;
         // update interval
         self.value -= self.length * sym;
-        if self.length < AC_MIN_LENGTH {
-            self.renorm_dec_interval()?;
-        }
+        self.renorm_dec_interval()?;
         // Only corrupted data can lead to a bigger symbol
         if sym >= (1 << 16) {
             return Err(std::io::Error::new(
@@ -316,13 +281,31 @@ impl<T: Read> ArithmeticDecoder<T> {
         Ok((upper_int << 32) | lower_int)
     }
 
+    #[inline(always)]
     fn renorm_dec_interval(&mut self) -> std::io::Result<()> {
-        loop {
-            self.value = (self.value << 8) | u32::from(self.in_stream.read_u8()?);
-            self.length <<= 8;
-            if self.length >= AC_MIN_LENGTH {
-                break;
+        if T::PEEKS {
+            // As many bytes as leave the length at least 2^24, at once: how
+            // many is not predictable, so there is no branch on it.
+            let bits = self.length.leading_zeros() & 24;
+            let next = u64::from(self.value) << 32 | u64::from(self.in_stream.peek());
+            self.value = ((next << bits) >> 32) as u32;
+            self.length <<= bits;
+            let taken = self.in_stream.take(bits / 8);
+            if taken.is_err() {
+                // `decode_symbol` relies on a valid interval.
+                self.reset();
             }
+            return taken;
+        }
+        while self.length < AC_MIN_LENGTH {
+            match self.in_stream.next_byte() {
+                Ok(byte) => self.value = (self.value << 8) | u32::from(byte),
+                Err(error) => {
+                    self.reset();
+                    return Err(error);
+                }
+            }
+            self.length <<= 8;
         }
         Ok(())
     }
