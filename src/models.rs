@@ -34,14 +34,42 @@ pub(crate) const BM_MAX_COUNT: u32 = 1 << BM_LENGTH_SHIFT;
 // for adaptive models
 pub(crate) const BM_LENGTH_SHIFT: u32 = 13;
 
+/// Follow the distribution, so that a search may read a few entries past it.
+const SENTINELS: usize = 4;
+const NEVER: u32 = i32::MAX as u32;
+
+/// How many entries from `distribution` on are not above `value`, which is
+/// less than `NEVER`. The entries ascend.
+///
+/// # Safety
+/// `distribution` points into the first part of a model's tables, at most at
+/// its first sentinel.
+#[inline(always)]
+pub(crate) unsafe fn symbols_not_above(distribution: *const u32, value: u32) -> u32 {
+    // Four at a time and without a branch on the answer, which is as hard to
+    // predict as the data is to compress. Rarely more than one round.
+    let mut count = 0;
+    loop {
+        let entries = distribution.add(count as usize);
+        let found = (0..4)
+            .map(|i| u32::from(*entries.add(i) <= value))
+            .sum::<u32>();
+        count += found;
+        if found < 4 {
+            return count;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ArithmeticModel {
     pub(crate) symbols: u32,
     pub(crate) compress: bool,
 
-    pub(crate) distribution: Vec<u32>,
-    pub(crate) symbol_count: Vec<u32>,
-    pub(crate) decoder_table: Vec<u32>,
+    /// Three parts in one allocation: the cumulative distribution (`symbols`
+    /// entries and `SENTINELS` that no value reaches), the counts (`symbols`),
+    /// and the decoder table (`table_size + 2`, or nothing for few symbols).
+    pub(crate) tables: Box<[u32]>,
 
     pub(crate) total_count: u32,
     pub(crate) update_cycle: u32,
@@ -60,9 +88,7 @@ impl ArithmeticModel {
         let mut model = Self {
             symbols,
             compress,
-            distribution: Vec::<u32>::new(),
-            symbol_count: Vec::<u32>::new(),
-            decoder_table: Vec::<u32>::new(),
+            tables: Box::default(),
             total_count: 0,
             update_cycle: 0,
             symbols_until_update: 0,
@@ -72,30 +98,34 @@ impl ArithmeticModel {
         };
 
         model.last_symbol = model.symbols - 1;
-        if !compress && model.symbols > 16 {
-            let mut table_bits = 3u32;
+        if !compress && model.symbols > 4 {
+            let mut table_bits = 4u32;
             while symbols > (1u32 << (table_bits + 2)) {
                 table_bits += 1;
             }
             model.table_size = 1 << table_bits;
             model.table_shift = DM_LENGTH_SHIFT - table_bits;
-            model.decoder_table = vec![0u32; (model.table_size + 2) as usize];
         } else {
             model.table_size = 0;
             model.table_shift = 0;
         }
 
-        model.distribution = vec![0u32; (model.symbols) as usize];
-        model.symbol_count = vec![0u32; (model.symbols) as usize];
+        let table_len = if model.table_size > 0 {
+            model.table_size as usize + 2
+        } else {
+            0
+        };
+        model.tables = vec![0u32; model.table_at() + table_len].into_boxed_slice();
+        model.tables[symbols as usize..symbols as usize + SENTINELS].fill(NEVER);
         model.update_cycle = model.symbols;
 
         if !init_table.is_empty() {
             for k in 0..model.symbols {
-                model.symbol_count[k as usize] = init_table[k as usize];
+                model.tables[model.counts_at() + k as usize] = init_table[k as usize];
             }
         } else {
             for k in 0..model.symbols {
-                model.symbol_count[k as usize] = 1;
+                model.tables[model.counts_at() + k as usize] = 1;
             }
         }
 
@@ -105,12 +135,28 @@ impl ArithmeticModel {
         model
     }
 
+    /// Where the counts begin in `tables`.
+    #[inline(always)]
+    pub(crate) fn counts_at(&self) -> usize {
+        self.symbols as usize + SENTINELS
+    }
+
+    /// Where the decoder table begins in `tables`.
+    #[inline(always)]
+    pub(crate) fn table_at(&self) -> usize {
+        2 * self.symbols as usize + SENTINELS
+    }
+
     pub fn update(&mut self) {
         //halve counts when a threshold os reached
+        let counts_at = self.counts_at();
+        let (distribution, rest) = self.tables.split_at_mut(counts_at);
+        let distribution = &mut distribution[..self.symbols as usize];
+        let (symbol_counts, decoder_table) = rest.split_at_mut(self.symbols as usize);
         self.total_count += self.update_cycle;
         if self.total_count > DM_MAX_COUNT {
             self.total_count = 0;
-            for symbol_count in &mut self.symbol_count {
+            for symbol_count in symbol_counts.iter_mut() {
                 *symbol_count = (*symbol_count + 1) >> 1;
                 self.total_count += *symbol_count;
             }
@@ -123,35 +169,34 @@ impl ArithmeticModel {
 
         if self.compress || self.table_size == 0 {
             for (symbol_distribution, symbol_count) in
-                self.distribution.iter_mut().zip(&self.symbol_count)
+                distribution.iter_mut().zip(symbol_counts.iter())
             {
                 *symbol_distribution = (scale * sum) >> (31 - DM_LENGTH_SHIFT);
                 sum += *symbol_count;
             }
         } else {
-            for (k, (symbol_distribution, symbol_count)) in self
-                .distribution
+            for (k, (symbol_distribution, symbol_count)) in distribution
                 .iter_mut()
-                .zip(&self.symbol_count)
+                .zip(symbol_counts.iter())
                 .enumerate()
             {
                 *symbol_distribution = (scale * sum) >> (31 - DM_LENGTH_SHIFT);
                 sum += *symbol_count;
                 let w = *symbol_distribution >> self.table_shift;
 
-                debug_assert!((w as usize) < self.decoder_table.len());
+                debug_assert!((w as usize) < decoder_table.len());
                 while s < w as usize {
                     s += 1;
-                    *unsafe { self.decoder_table.get_unchecked_mut(s) } = (k - 1) as u32;
+                    *unsafe { decoder_table.get_unchecked_mut(s) } = (k - 1) as u32;
                 }
             }
 
-            self.decoder_table[0] = 0;
+            decoder_table[0] = 0;
             //decoder_table as self.table_size + 2 elements
-            debug_assert!(self.decoder_table.len() >= self.table_size as usize);
+            debug_assert!(decoder_table.len() >= self.table_size as usize);
             while s <= self.table_size as usize {
                 s += 1;
-                *unsafe { self.decoder_table.get_unchecked_mut(s) } = self.symbols - 1;
+                *unsafe { decoder_table.get_unchecked_mut(s) } = self.symbols - 1;
             }
         }
 

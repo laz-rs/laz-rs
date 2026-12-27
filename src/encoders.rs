@@ -234,14 +234,14 @@ impl<T: Write> ArithmeticEncoder<T> {
 
         //compute products
         if sym == model.last_symbol {
-            x = model.distribution[sym as usize] * (self.length >> DM_LENGTH_SHIFT);
+            x = model.tables[sym as usize] * (self.length >> DM_LENGTH_SHIFT);
             self.base = self.base.wrapping_add(x); // update interval
             self.length -= x; // no product needed
         } else {
             self.length >>= DM_LENGTH_SHIFT;
-            x = model.distribution[sym as usize] * self.length;
+            x = model.tables[sym as usize] * self.length;
             self.base = self.base.wrapping_add(x);
-            self.length = model.distribution[(sym + 1) as usize] * self.length - x;
+            self.length = model.tables[(sym + 1) as usize] * self.length - x;
         }
 
         if init_base > self.base {
@@ -250,7 +250,8 @@ impl<T: Write> ArithmeticEncoder<T> {
         if self.length < AC_MIN_LENGTH {
             self.renorm_enc_interval()?;
         }
-        model.symbol_count[sym as usize] += 1;
+        let count = model.counts_at() + sym as usize;
+        model.tables[count] += 1;
         model.symbols_until_update -= 1;
         if model.symbols_until_update == 0 {
             model.update();

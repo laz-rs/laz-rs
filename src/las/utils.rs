@@ -48,56 +48,24 @@ impl<T: Zero + Copy + PartialOrd> StreamingMedian<T> {
         }
     }
 
+    /// Drop the highest or the lowest of the five and sort `v` in. Which value
+    /// comes where is as random as the points, so nothing here branches on it.
+    #[inline]
     pub fn add(&mut self, v: T) {
-        unsafe {
-            if self.high {
-                if v < *self.values.get_unchecked(2) {
-                    *self.values.get_unchecked_mut(4) = *self.values.get_unchecked(3);
-                    *self.values.get_unchecked_mut(3) = *self.values.get_unchecked(2);
-                    if v < *self.values.get_unchecked(0) {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = *self.values.get_unchecked(0);
-                        *self.values.get_unchecked_mut(0) = v;
-                    } else if v < *self.values.get_unchecked(1) {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(2) = v;
-                    }
-                } else {
-                    if v < *self.values.get_unchecked(3) {
-                        *self.values.get_unchecked_mut(4) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(4) = v;
-                    }
-                    self.high = false;
-                }
-            } else {
-                if *self.values.get_unchecked(2) < v {
-                    *self.values.get_unchecked_mut(0) = *self.values.get_unchecked(1);
-                    *self.values.get_unchecked_mut(1) = *self.values.get_unchecked(2);
-                    if *self.values.get_unchecked(4) < v {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = *self.values.get_unchecked(4);
-                        *self.values.get_unchecked_mut(4) = v;
-                    } else if *self.values.get_unchecked(3) < v {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(2) = v;
-                    }
-                } else {
-                    if *self.values.get_unchecked(1) < v {
-                        *self.values.get_unchecked_mut(0) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(0) = v;
-                    }
-                    self.high = true;
-                }
-            }
-        }
+        let min = |a: T, b: T| if b < a { b } else { a };
+        let max = |a: T, b: T| if a < b { b } else { a };
+        let [v0, v1, v2, v3, v4] = self.values;
+        let high = self.high;
+        let pick = |a: T, b: T| if high { a } else { b };
+        let kept = [pick(v0, v1), pick(v1, v2), pick(v2, v3), pick(v3, v4)];
+        self.values = [
+            min(kept[0], v),
+            max(kept[0], min(kept[1], v)),
+            max(kept[1], min(kept[2], v)),
+            max(kept[2], min(kept[3], v)),
+            max(kept[3], v),
+        ];
+        self.high = if high { v < v2 } else { !(v2 < v) };
     }
 
     pub fn get(&self) -> T {
@@ -169,13 +137,14 @@ pub fn i32_quantize(n: f32) -> i32 {
 pub(crate) fn copy_bytes_into_decoder<R: Read + Seek>(
     is_requested: bool,
     num_bytes: usize,
-    decoder: &mut ArithmeticDecoder<Cursor<Vec<u8>>>,
+    decoder: &mut ArithmeticDecoder<crate::bytes::LayerBytes>,
     src: &mut R,
 ) -> std::io::Result<bool> {
-    let inner_vec = decoder.get_mut().get_mut();
+    let inner_vec = decoder.get_mut().restart();
     if is_requested {
         if num_bytes > 0 {
             read_exact_into_vec(src, inner_vec, num_bytes)?;
+            decoder.get_mut().start();
             decoder.read_init_bytes()?;
             Ok(true)
         } else {

@@ -68,7 +68,7 @@ mod v3_v4 {
 
     // Here VERSION refers to the las compression version, so either 3 or 4
     pub struct LasNIRDecompressorImpl<const VERSION: usize> {
-        decoder: ArithmeticDecoder<Cursor<Vec<u8>>>,
+        decoder: ArithmeticDecoder<crate::bytes::LayerBytes>,
         is_requested: bool,
         should_decompress: bool,
         layer_size: u32,
@@ -81,7 +81,7 @@ mod v3_v4 {
     impl<const VERSION: usize> Default for LasNIRDecompressorImpl<VERSION> {
         fn default() -> Self {
             Self {
-                decoder: ArithmeticDecoder::new(Cursor::new(Vec::<u8>::new())),
+                decoder: ArithmeticDecoder::new(crate::bytes::LayerBytes::default()),
                 contexts: [
                     NirContext::default(),
                     NirContext::default(),

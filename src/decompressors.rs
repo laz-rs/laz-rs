@@ -28,7 +28,7 @@
 ===============================================================================
 */
 
-use std::io::Read;
+use crate::bytes::ByteSource;
 
 use crate::decoders;
 use crate::models;
@@ -135,7 +135,7 @@ impl IntegerDecompressor {
         }
     }
 
-    pub fn decompress<T: Read>(
+    pub fn decompress<T: ByteSource>(
         &mut self,
         dec: &mut decoders::ArithmeticDecoder<T>,
         pred: i32,
@@ -190,15 +190,11 @@ impl IntegerDecompressor {
                             c = (c << k1 as i32) | c1 as i32;
                         }
 
-                        // translate c back into its correct interval
-                        if c >= (1u32 << (self.k - 1)) as i32 {
-                            // so we translate c back into the interval [ 2^(k-1) + 1  ...  2^k ] by adding 1
-                            c = c.wrapping_add(1);
-                        } else {
-                            // otherwise c is in the interval [ 0 ...  + 2^(k-1) - 1 ]
-                            // so we translate c back into the interval [ - (2^k - 1)  ...  - (2^(k-1)) ] by subtracting (2^k - 1)
-                            c -= ((1u32 << self.k) - 1) as i32;
-                        }
+                        // The lower half of [0, 2^k - 1] stands for
+                        // [-(2^k - 1), -2^(k-1)], the upper for [2^(k-1) + 1, 2^k].
+                        let upper = c >= (1u32 << (self.k - 1)) as i32;
+                        let lower_offset = ((1u32 << self.k) - 1) as i32;
+                        c = c.wrapping_add(if upper { 1 } else { -lower_offset });
                     } else {
                         c = self.corr_min;
                     }
@@ -210,11 +206,15 @@ impl IntegerDecompressor {
         };
         //--- read corrector ---//
         let mut real = pred.wrapping_add(corr);
-        if real < 0 {
-            real += self.corr_range as i32;
-        } else if real >= self.corr_range as i32 {
-            real -= self.corr_range as i32
-        }
+        let range = self.corr_range as i32;
+        let wrap = if real < 0 {
+            range
+        } else if real >= range {
+            range.wrapping_neg()
+        } else {
+            0
+        };
+        real = real.wrapping_add(wrap);
         Ok(real)
     }
 }
